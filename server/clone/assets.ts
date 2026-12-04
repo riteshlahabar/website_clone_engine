@@ -197,6 +197,99 @@ export function applyImageMap(
   const walk = (node: ElementorNode): void => {
     swap(node.settings.image);
     swap(node.settings.background_image);
+    swap(node.settings.background_video_fallback);
+    for (const child of node.elements) walk(child);
+  };
+
+  for (const node of elements) walk(node);
+  return rewritten;
+}
+
+/** An `href="…"` in markup a widget carries. */
+const HREF = /(\shref\s*=\s*)(["'])(.*?)\2/gi;
+
+/**
+ * Point every link in a natively mapped page at the clone's own pages.
+ *
+ * The markup path has always done this — `sanitizeHtml` rewrites hrefs as it
+ * sanitises — but the native path had no equivalent, so a page built from
+ * widgets kept the source's absolute URLs: every nav item, breadcrumb and
+ * call to action sent the visitor straight back to the site being cloned, and
+ * the clone's own pages were unreachable from one another.
+ *
+ * Three places hold a URL and all three are easy to miss: a Button's
+ * `link.url`, an Icon List item's `link.url`, and an `<a href>` inside the
+ * HTML a heading, text or list widget carries.
+ */
+export function applyLinkMap(
+  elements: ElementorNode[],
+  rewrite: (url: string) => string | null,
+): number {
+  let rewritten = 0;
+
+  const swapLink = (target: unknown): void => {
+    const slot = target as { url?: string } | undefined;
+    if (!slot?.url) return;
+    const replacement = rewrite(slot.url);
+    if (!replacement) return;
+    slot.url = replacement;
+    rewritten += 1;
+  };
+
+  const swapHrefs = (html: unknown): string | undefined => {
+    if (typeof html !== "string" || !html.includes("href=")) return undefined;
+    return html.replace(HREF, (whole, lead: string, quote: string, url: string) => {
+      const replacement = rewrite(url);
+      if (!replacement) return whole;
+      rewritten += 1;
+      return `${lead}${quote}${replacement}${quote}`;
+    });
+  };
+
+  const walk = (node: ElementorNode): void => {
+    swapLink(node.settings.link);
+    for (const key of ["editor", "title", "text"] as const) {
+      const swapped = swapHrefs(node.settings[key]);
+      if (swapped !== undefined) node.settings[key] = swapped;
+    }
+    const items = node.settings.icon_list;
+    if (Array.isArray(items)) {
+      for (const item of items as Array<Record<string, unknown>>) {
+        swapLink(item.link);
+        const swapped = swapHrefs(item.text);
+        if (swapped !== undefined) item.text = swapped;
+      }
+    }
+    for (const child of node.elements) walk(child);
+  };
+
+  for (const node of elements) walk(node);
+  return rewritten;
+}
+
+/**
+ * Point container background videos at their localized copies.
+ *
+ * Separate from the image map because video is not imported into the media
+ * library — it lands in the theme's assets folder (see the pipeline), so the
+ * replacement is a plain string rather than a `{url, id}` pair. Left alone,
+ * a cloned hero would stream its background from the original host forever.
+ */
+export function applyMediaMap(
+  elements: ElementorNode[],
+  rewrite: (url: string) => string | null,
+): number {
+  let rewritten = 0;
+
+  const walk = (node: ElementorNode): void => {
+    const link = node.settings.background_video_link;
+    if (typeof link === "string") {
+      const replacement = rewrite(link);
+      if (replacement) {
+        node.settings.background_video_link = replacement;
+        rewritten += 1;
+      }
+    }
     for (const child of node.elements) walk(child);
   };
 

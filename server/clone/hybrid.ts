@@ -17,7 +17,7 @@ import * as cheerio from "cheerio";
 import type { ElementorNode } from "../elementor/compose.ts";
 import type { CapturedSection } from "./capture.ts";
 import { SCOPE_CLASS } from "./css.ts";
-import { countWidgets, mapSection } from "./map.ts";
+import { countWidgets, mapSection, type MapResult } from "./map.ts";
 import type { UrlRewriter } from "./css.ts";
 
 /** Elements that never survive translation into Elementor widgets. */
@@ -204,14 +204,33 @@ export type HybridOptions = {
   sanitize?: SanitizeOptions;
 };
 
+/**
+ * What a decorative loss costs, against 1 for a piece of lost content.
+ *
+ * Measured: the test site's sub-page heroes are a heading, a paragraph and one
+ * `absolute inset-0 opacity-10` dot-pattern overlay. Counting that overlay as
+ * a whole unit of lost content scored them 1/3 — over the 0.25 threshold — so
+ * every one of those four heroes became an uneditable HTML block to preserve a
+ * texture nobody can see. That is the wrong way round.
+ */
+const DECORATIVE_WEIGHT = 0.25;
+
 /** Score one section: 0 means translated cleanly, 1 means nothing survived. */
 export function scoreSection(
   section: CapturedSection,
   widgets: number,
-  unmapped: number,
+  unmapped: number | MapResult["unmapped"],
+  /**
+   * Videos the mapper reproduced as a container background. A hero whose
+   * background video has been carried over is not a section Elementor cannot
+   * express — it is one it just expressed.
+   */
+  reproducedVideos = 0,
 ): { score: number; blocker?: string } {
   for (const tag of HARD_DISQUALIFIERS) {
-    if (tagCount(section.html, tag) > 0) {
+    const count = tagCount(section.html, tag);
+    const allowed = tag === "video" ? reproducedVideos : 0;
+    if (count > allowed) {
       return { score: 1, blocker: `contains <${tag}>` };
     }
   }
@@ -222,7 +241,14 @@ export function scoreSection(
     lossy += tagCount(section.html, tag) * weight;
   }
 
-  const lost = unmapped + lossy;
+  // A number is still accepted so every loss counts as content, which is the
+  // safe reading when the caller has not said otherwise.
+  const unmappedCost =
+    typeof unmapped === "number"
+      ? unmapped
+      : unmapped.reduce((total, entry) => total + (entry.decorative ? DECORATIVE_WEIGHT : 1), 0);
+
+  const lost = unmappedCost + lossy;
   const total = widgets + lost;
   return { score: total === 0 ? 0 : lost / total };
 }
@@ -260,7 +286,7 @@ export function mapSectionsHybrid(
 
     const mapped = mapSection(section);
     const widgets = countWidgets(mapped.elements);
-    const { score, blocker } = scoreSection(section, widgets, mapped.unmapped.length);
+    const { score, blocker } = scoreSection(section, widgets, mapped.unmapped, mapped.backgroundVideos.length);
 
     const useHtml =
       mode !== "editable" && (blocker !== undefined || score > options.threshold);

@@ -270,6 +270,12 @@ export type CloneResult = {
 /** The clone form's state. Mirrors cloneSpecSchema on the server. */
 export type CloneDraft = {
   sourceUrl: string;
+  /**
+   * Extra pages named by hand, as typed — a path like `/services` or a full
+   * URL. Resolved against `sourceUrl` on submit. One entry per row in the
+   * form, blanks included, so a row stays put while it is being filled in.
+   */
+  extraPages: string[];
   targetPath: string;
   dbName: string;
   dbUser: string;
@@ -289,6 +295,7 @@ export type CloneDraft = {
 export function emptyCloneDraft(): CloneDraft {
   return {
     sourceUrl: "",
+    extraPages: [],
     // Deliberately empty. Pre-filling the htdocs root looked like a valid
     // value but was rejected on submit, which read as a bug.
     targetPath: "",
@@ -336,6 +343,9 @@ export function normalizeCloneDraft(stored: unknown): CloneDraft {
 
   return {
     sourceUrl: text("sourceUrl"),
+    extraPages: Array.isArray(raw.extraPages)
+      ? raw.extraPages.filter((entry): entry is string => typeof entry === "string")
+      : defaults.extraPages,
     targetPath: text("targetPath"),
     dbName: text("dbName"),
     dbUser: text("dbUser") || defaults.dbUser,
@@ -353,6 +363,30 @@ export function normalizeCloneDraft(stored: unknown): CloneDraft {
     htmlFallbackThreshold: Math.min(1, Math.max(0, number("htmlFallbackThreshold"))),
     viewportWidth: Math.min(2560, Math.max(320, Math.round(number("viewportWidth")))),
   };
+}
+
+/**
+ * The extra page rows as absolute URLs, in order, de-duplicated.
+ *
+ * Anything unparseable against the source URL is dropped rather than sent: the
+ * schema would reject the whole spec over one half-typed row, which reads as
+ * the form being broken.
+ */
+export function resolveExtraPages(draft: CloneDraft): string[] {
+  const base = draft.sourceUrl.trim();
+  if (!base) return [];
+  const resolved: string[] = [];
+  for (const row of draft.extraPages) {
+    const value = row.trim();
+    if (!value) continue;
+    try {
+      const url = new URL(value, base).toString();
+      if (!resolved.includes(url)) resolved.push(url);
+    } catch {
+      // Not a URL yet. The row stays in the form; it just is not sent.
+    }
+  }
+  return resolved;
 }
 
 /** Shape the draft into the server's cloneSpecSchema. */
@@ -375,7 +409,10 @@ export function toClonePayload(
     },
     crawl: {
       maxPages: draft.maxPages,
-      urls: [],
+      // Relative paths are resolved here rather than on the server, which only
+      // ever sees absolute URLs. Empty rows are dropped; a row the user has
+      // not finished typing is not a page.
+      urls: resolveExtraPages(draft),
       respectRobots: draft.respectRobots,
     },
     fidelity: {

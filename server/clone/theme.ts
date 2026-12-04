@@ -23,7 +23,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as cheerio from "cheerio";
 import type { CapturedSection, CapturedShell } from "./capture.ts";
-import { SCOPE_CLASS } from "./css.ts";
+import { NATIVE_CLASS, SCOPE_CLASS } from "./css.ts";
 import { sanitizeHtml, type SanitizeOptions } from "./hybrid.ts";
 
 /** The menu location the generated theme registers. */
@@ -300,8 +300,8 @@ const PASSTHROUGH_CSS = `
 .${SCOPE_CLASS}-page .entry-content,
 .${SCOPE_CLASS}-main .elementor,
 .${SCOPE_CLASS}-main .elementor-section-wrap,
-.${SCOPE_CLASS}-main .elementor > .e-con,
-.${SCOPE_CLASS}-main .e-con > .e-con-inner,
+.${SCOPE_CLASS}-main .elementor > .e-con:not(.${NATIVE_CLASS}),
+.${SCOPE_CLASS}-main .e-con:not(.${NATIVE_CLASS}) > .e-con-inner,
 .${SCOPE_CLASS}-main .elementor-widget-html,
 .${SCOPE_CLASS}-main .elementor-widget-html > .elementor-widget-container,
 .${SCOPE_CLASS}-main .elementor-widget-html > .elementor-widget-container > .${SCOPE_CLASS} {
@@ -320,6 +320,25 @@ const PASSTHROUGH_CSS = `
 .${SCOPE_CLASS}-page > .page-header,
 .${SCOPE_CLASS}-page .page-header > .entry-title {
 	display: none;
+}
+
+/* An Icon List renders <li><span class="elementor-icon-list-icon">…</span>
+   <span class="elementor-icon-list-text">label</span></li>, where the source
+   wrote <li><span>marker</span> label</li>. So a source rule for the marker —
+   on the test site a 23px round badge — matches Elementor's *text* span too and
+   squashes the whole label into the badge. That second span is Elementor's
+   invention, not the source's, so neutralising it restores what the source
+   meant rather than overriding it. The marker span is left alone: it is the one
+   the rule was written for. */
+.${SCOPE_CLASS}-main .elementor-widget-icon-list .elementor-icon-list-text {
+	display: inline;
+	width: auto;
+	height: auto;
+	background: none;
+	border-radius: 0;
+	place-items: initial;
+	color: inherit;
+	font-size: inherit;
 }
 
 /* The admin bar is fixed and would sit on top of a cloned fixed header. */

@@ -25,6 +25,39 @@ import selectorParser from "postcss-selector-parser";
 export const SCOPE_CLASS = "wpc-clone";
 
 /**
+ * Marks an Elementor container the mapper generated, as opposed to one merely
+ * wrapping a block of cloned markup.
+ *
+ * The theme flattens Elementor's wrapper boxes with `display: contents` so
+ * cloned markup lays itself out the way it did on the source. A natively
+ * mapped container is not a wrapper — it *is* the section, wearing the
+ * source's own `bg-…` and `py-…` classes — so flattening it throws its
+ * background and padding away. Both kinds appear on the same page in `auto`
+ * mode, so the distinction has to be per element rather than per clone.
+ */
+export const NATIVE_CLASS = "wpc-native";
+
+/**
+ * Classes Elementor must not be given back.
+ *
+ * Re-applying Elementor's own structural classes to a generated element makes
+ * it try to be two things at once, and a stray `elementor-element-<id>` would
+ * collide with a real element's generated CSS. The same applies to markup a
+ * widget holds, so both the mapper and the rich-text builder filter through
+ * `publishableClasses`.
+ */
+const CLASS_BLOCKLIST = /^(elementor|e-con|e-child|swiper|wp-)/;
+
+/** A source element's classes, minus the ones that belong to Elementor. */
+export function publishableClasses(classes: string | undefined): string | undefined {
+  if (!classes) return undefined;
+  const kept = classes
+    .split(/\s+/)
+    .filter((name) => name.length > 0 && !CLASS_BLOCKLIST.test(name));
+  return kept.length > 0 ? kept.join(" ") : undefined;
+}
+
+/**
  * Selectors that mean "the page itself" and should become the wrapper.
  *
  * `:root` is included deliberately, so custom properties declared on it are

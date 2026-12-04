@@ -46,6 +46,9 @@ export function normalizeUrl(input: string, base?: string): string | null {
   parsed.hash = "";
   for (const param of TRACKING_PARAMS) parsed.searchParams.delete(param);
   parsed.hostname = parsed.hostname.toLowerCase();
+  // `/vertex/index.html` and `/vertex/` are one page. Folding the directory
+  // index away before the trailing slash goes means both reach the same key.
+  parsed.pathname = parsed.pathname.replace(/\/index\.(html?|php)$/i, "/");
   if (parsed.pathname !== "/" && parsed.pathname.endsWith("/")) {
     parsed.pathname = parsed.pathname.replace(/\/+$/, "");
   }
@@ -82,12 +85,17 @@ export function isCrawlable(url: string, origin: URL): boolean {
  * on real sites and a collision would silently overwrite a page. Internal
  * links are rewritten from an explicit URL map, so slug shape costs nothing.
  */
-export function slugForUrl(url: string): string {
+export function slugForUrl(url: string, stripPrefix = "/"): string {
   let pathname: string;
   try {
     pathname = new URL(url).pathname;
   } catch {
     pathname = url;
+  }
+  // A clone of `/vertex/` should yield `about`, not `vertex-about`: the folder
+  // the clone started in is not part of any page's identity within it.
+  if (stripPrefix !== "/" && pathname.startsWith(stripPrefix)) {
+    pathname = pathname.slice(stripPrefix.length);
   }
   const slug = pathname
     .toLowerCase()
@@ -167,7 +175,18 @@ export function robotsAllows(rules: RobotsRules, url: string): boolean {
   return longest(rules.allow) >= disallowed;
 }
 
-async function fetchText(url: string, timeoutMs = 20_000): Promise<string | null> {
+/** A fetched document, plus the URL the response actually came from. */
+type Fetched = { text: string; finalUrl: string };
+
+/**
+ * Fetch a URL as text, reporting where the response came from.
+ *
+ * The final URL is what relative links must resolve against. A bare directory
+ * path redirects — `/vertex` to `/vertex/` — and resolving `about.html`
+ * against the pre-redirect form gives `/about.html`: one directory too high,
+ * and a 404 for every link on the page.
+ */
+async function fetchText(url: string, timeoutMs = 20_000): Promise<Fetched | null> {
   try {
     const response = await fetch(url, {
       headers: { "user-agent": DESKTOP_UA, accept: "*/*" },
@@ -175,10 +194,17 @@ async function fetchText(url: string, timeoutMs = 20_000): Promise<string | null
       redirect: "follow",
     });
     if (!response.ok) return null;
-    return await response.text();
+    // A hand-built Response carries no `url`, so fall back to the request's.
+    return { text: await response.text(), finalUrl: response.url || url };
   } catch {
     return null;
   }
+}
+
+/** The directory a URL lives in: `/vertex/about.html` → `/vertex/`. */
+function directoryOf(url: string): string {
+  const { pathname } = new URL(url);
+  return pathname.endsWith("/") ? pathname : pathname.replace(/[^/]*$/, "");
 }
 
 /** Follow a sitemap, including a sitemap index pointing at more sitemaps. */
@@ -190,10 +216,10 @@ async function collectSitemap(
   if (depth > 2 || seen.has(url)) return [];
   seen.add(url);
 
-  const xml = await fetchText(url);
-  if (!xml) return [];
+  const fetched = await fetchText(url);
+  if (!fetched) return [];
 
-  const $ = cheerio.load(xml, { xmlMode: true });
+  const $ = cheerio.load(fetched.text, { xmlMode: true });
   const nested = $("sitemap > loc").map((_, el) => $(el).text().trim()).get();
   const pages = $("url > loc").map((_, el) => $(el).text().trim()).get();
 
@@ -220,7 +246,75 @@ function linksFrom(html: string, pageUrl: string, origin: URL): string[] {
 export type DiscoverOptions = {
   maxPages: number;
   respectRobots: boolean;
+  /**
+   * Pages named explicitly by the user, absolute or relative to the source.
+   *
+   * These are kept even when fetching them fails. A client-side router's
+   * routes are frequently unknown to the server — the user clicked the link
+   * and saw the page, and a 404 from a path probe does not outrank that. The
+   * capture phase renders them and is the thing that decides whether a page is
+   * really there.
+   */
+  extraUrls?: string[];
 };
+
+/**
+ * A readable title for a page whose HTML we could not fetch.
+ * `/about-us` → "About Us".
+ */
+export function titleFromUrl(url: string): string {
+  const slug = slugForUrl(url);
+  if (slug === "home") return "Home";
+  return slug
+    .split("-")
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+/**
+ * Same-site page links from a rendered copy of the entry page.
+ *
+ * Only called when the static crawl found nothing to follow, because it costs
+ * a Chromium launch. Playwright is imported lazily for the same reason: the
+ * common path should not pay for it.
+ */
+async function renderedSeeds(
+  startUrl: string,
+  origin: URL,
+  logger: JobLogger,
+): Promise<string[]> {
+  const { launchBrowser, renderedLinks } = await import("./extract.ts");
+  let browser;
+  try {
+    browser = await launchBrowser();
+  } catch (error) {
+    logger.warn(
+      `Could not start a browser to look for client-side routes: ` +
+        `${error instanceof Error ? error.message : error}`,
+    );
+    return [];
+  }
+  try {
+    const hrefs = await renderedLinks(browser, startUrl);
+    const seeds = [...new Set(hrefs)]
+      .map((href) => normalizeUrl(href))
+      .filter((href): href is string => href !== null && isCrawlable(href, origin))
+      .filter((href) => href !== startUrl);
+    logger.log(
+      `Rendered the entry page: ${hrefs.length} link(s) in the DOM, ` +
+        `${seeds.length} of them same-site page route(s).`,
+    );
+    return seeds;
+  } catch (error) {
+    logger.warn(
+      `Rendering the entry page failed: ${error instanceof Error ? error.message : error}`,
+    );
+    return [];
+  } finally {
+    await browser.close();
+  }
+}
 
 /**
  * Find the pages to clone, starting from one URL.
@@ -240,9 +334,9 @@ export async function discoverPages(
   logger.step(`Discovering pages on ${origin.hostname}…`);
 
   let rules: RobotsRules = { disallow: [], allow: [], sitemaps: [] };
-  const robotsText = await fetchText(new URL("/robots.txt", origin).toString());
-  if (robotsText) {
-    rules = parseRobots(robotsText);
+  const robots = await fetchText(new URL("/robots.txt", origin).toString());
+  if (robots) {
+    rules = parseRobots(robots.text);
     logger.log(
       `robots.txt: ${rules.disallow.length} disallow rule(s), ` +
         `${rules.sitemaps.length} sitemap reference(s).`,
@@ -275,8 +369,29 @@ export async function discoverPages(
     }
   }
 
-  const queue: Array<{ url: string; depth: number }> = [{ url: start, depth: 0 }];
+  const queue: Array<{ url: string; depth: number; explicit?: boolean }> = [
+    { url: start, depth: 0 },
+  ];
   const enqueued = new Set<string>([start]);
+
+  // The user's own list goes in before the sitemap's, at depth 0, so it keeps
+  // its place if the page cap cuts the crawl short. Resolved against the
+  // source URL, so "/services" and a full URL both work.
+  const explicit: string[] = [];
+  for (const raw of options.extraUrls ?? []) {
+    const normalized = normalizeUrl(raw.trim(), start);
+    if (!normalized || enqueued.has(normalized)) continue;
+    if (!isCrawlable(normalized, origin)) {
+      logger.warn(`Ignoring "${raw}" — it is not a page on ${origin.hostname}.`);
+      continue;
+    }
+    enqueued.add(normalized);
+    explicit.push(normalized);
+    queue.push({ url: normalized, depth: 0, explicit: true });
+  }
+  if (explicit.length > 0) {
+    logger.log(`${explicit.length} page(s) named explicitly: ${explicit.join(", ")}`);
+  }
 
   for (const raw of fromSitemap) {
     const normalized = normalizeUrl(raw);
@@ -288,6 +403,34 @@ export async function discoverPages(
 
   const pages: DiscoveredPage[] = [];
   const usedSlugs = new Set<string>();
+
+  /**
+   * The folder the clone started in, taken from the entry page's final URL.
+   * The crawl is kept inside it, so cloning `/vertex/` cannot wander up into
+   * `/` and drag in whatever else the host happens to serve.
+   */
+  let confineTo: string | null = null;
+
+  /**
+   * Record a page, assigning the front-page role and a collision-free slug.
+   *
+   * `url` is the canonical key; `documentUrl` is what gets loaded, and what
+   * relative links and assets resolve against. They differ whenever the server
+   * redirects, and it is the loadable form the rest of the clone needs.
+   */
+  const addPage = (url: string, documentUrl: string, depth: number, title: string): void => {
+    const isFront = pages.length === 0;
+    let slug = isFront ? "home" : slugForUrl(url, confineTo ?? "/");
+    if (usedSlugs.has(slug)) slug = `${slug}-${pages.length + 1}`;
+    usedSlugs.add(slug);
+    pages.push({
+      url: documentUrl,
+      slug,
+      title: title.slice(0, 180),
+      depth,
+      isFrontPage: isFront,
+    });
+  };
 
   // Fetched in batches rather than one at a time: measured against a real
   // eight-page site, sequential fetching took 27s because each request waits
@@ -303,46 +446,84 @@ export async function discoverPages(
     if (batch.length === 0) continue;
 
     const fetched = await Promise.all(
-      batch.map(async (entry) => ({ entry, html: await fetchText(entry.url) })),
+      batch.map(async (entry) => ({ entry, got: await fetchText(entry.url) })),
     );
 
-    for (const { entry, html } of fetched) {
+    for (const { entry, got } of fetched) {
       if (pages.length >= options.maxPages) break;
       const { url, depth } = entry;
+      const html = got?.text ?? null;
+      // Where the response really came from, so relative links resolve from
+      // the right directory even when the request was redirected.
+      const documentUrl = got?.finalUrl ?? url;
 
-      if (html === null) {
-        logger.warn(`Skipped ${url} — could not be fetched.`);
+      if (confineTo === null) {
+        confineTo = directoryOf(documentUrl);
+      } else if (!new URL(documentUrl).pathname.startsWith(confineTo)) {
+        logger.warn(`Skipped ${url} — outside ${confineTo}, where the clone started.`);
         continue;
       }
-      // A page that is really a file (served as PDF, say) has no markup to map.
-      if (!/<html|<body|<!doctype/i.test(html)) {
-        logger.warn(`Skipped ${url} — not an HTML page.`);
+
+      const unusable = html === null
+        ? "could not be fetched"
+        // A page that is really a file (served as PDF, say) has no markup to map.
+        : !/<html|<body|<!doctype/i.test(html)
+          ? "not an HTML page"
+          : null;
+
+      if (unusable !== null) {
+        if (!entry.explicit) {
+          logger.warn(`Skipped ${url} — ${unusable}.`);
+          continue;
+        }
+        // Kept on the user's word. The server not serving the path says
+        // nothing about whether a client-side router serves it.
+        logger.log(
+          `${url} — ${unusable}; keeping it, and capture will try in-page navigation.`,
+        );
+        addPage(url, documentUrl, depth, titleFromUrl(url));
         continue;
       }
 
-      const $ = cheerio.load(html);
+      const $ = cheerio.load(html!);
       const title = ($("title").first().text() || "").trim() ||
         ($("h1").first().text() || "").trim() ||
         url;
 
-      const isFront = pages.length === 0;
-      let slug = isFront ? "home" : slugForUrl(url);
-      if (usedSlugs.has(slug)) slug = `${slug}-${pages.length + 1}`;
-      usedSlugs.add(slug);
+      addPage(url, documentUrl, depth, title);
 
-      pages.push({
-        url,
-        slug,
-        title: title.slice(0, 180),
-        depth,
-        isFrontPage: isFront,
-      });
-
-      for (const link of linksFrom(html, url, origin)) {
+      for (const link of linksFrom(html!, documentUrl, origin)) {
         if (enqueued.has(link)) continue;
         enqueued.add(link);
         queue.push({ url: link, depth: depth + 1 });
       }
+    }
+  }
+
+  // One page and nothing left to follow is the signature of a single-page app:
+  // the server sent a shell, so there were no links in it to crawl. Render the
+  // entry page once and ask the DOM instead. Skipped when the user supplied a
+  // list, since they have already answered the question.
+  if (pages.length === 1 && queue.length === 0 && explicit.length === 0) {
+    logger.log(
+      "Only the entry page was found and it links nowhere — looking for " +
+        "client-side routes in the rendered page.",
+    );
+    const seeds = await renderedSeeds(start, origin, logger);
+    for (const seed of seeds) {
+      if (pages.length >= options.maxPages) break;
+      if (enqueued.has(seed) || !allowed(seed)) continue;
+      if (confineTo !== null && !new URL(seed).pathname.startsWith(confineTo)) continue;
+      enqueued.add(seed);
+      // Not fetched: these are the routes a static fetch cannot see, so a
+      // fetch would only report the 404 that hid them in the first place.
+      // Capture renders each one and skips whatever turns out not to exist.
+      addPage(seed, seed, 1, titleFromUrl(seed));
+    }
+    if (seeds.length > 0) {
+      logger.log(
+        `Added ${pages.length - 1} client-side route(s); capture will confirm each one.`,
+      );
     }
   }
 

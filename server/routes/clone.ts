@@ -73,7 +73,11 @@ export function registerCloneRoutes(app: FastifyInstance): void {
     const job = startJob(`discover:${new URL(spec.sourceUrl).hostname}`, async (logger) => {
       const pages: DiscoveredPage[] = await discoverPages(
         spec.sourceUrl,
-        { maxPages: spec.crawl.maxPages, respectRobots: spec.crawl.respectRobots },
+        {
+          maxPages: spec.crawl.maxPages,
+          respectRobots: spec.crawl.respectRobots,
+          extraUrls: spec.crawl.urls,
+        },
         logger,
       );
       return { pages };

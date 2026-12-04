@@ -91,6 +91,24 @@ export default function ClonePanel({ ready }: { ready: boolean }) {
     [],
   );
 
+  const addExtraPage = useCallback(() => {
+    setDraft((current) => ({ ...current, extraPages: [...current.extraPages, ""] }));
+  }, []);
+
+  const setExtraPage = useCallback((index: number, value: string) => {
+    setDraft((current) => ({
+      ...current,
+      extraPages: current.extraPages.map((entry, i) => (i === index ? value : entry)),
+    }));
+  }, []);
+
+  const removeExtraPage = useCallback((index: number) => {
+    setDraft((current) => ({
+      ...current,
+      extraPages: current.extraPages.filter((_, i) => i !== index),
+    }));
+  }, []);
+
   const reset = useCallback(() => {
     setErrors([]);
     setNotice(null);
@@ -208,6 +226,54 @@ export default function ClonePanel({ ready }: { ready: boolean }) {
               className={INPUT_CLASS}
             />
           </Field>
+        </div>
+
+        <div className="sm:col-span-3">
+          <span className="text-sm font-medium text-slate-800">Additional pages</span>
+          {draft.extraPages.length > 0 ? (
+            <ul className="mt-1 space-y-2">
+              {draft.extraPages.map((value, index) => (
+                // Keyed by position: these rows have no identity of their own,
+                // and keying by value would remount the input on every
+                // keystroke and lose the caret.
+                <li key={index} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={value}
+                    onChange={(event) => setExtraPage(index, event.target.value)}
+                    disabled={busy}
+                    placeholder="/services"
+                    aria-label={`Additional page ${index + 1}`}
+                    className={`${INPUT_CLASS} mt-0 min-w-0 flex-1`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeExtraPage(index)}
+                    disabled={busy}
+                    aria-label={`Remove page ${index + 1}`}
+                    title="Remove this page"
+                    className="shrink-0 rounded-md px-3 py-2 text-sm font-medium text-slate-500 ring-1 ring-slate-300 hover:bg-slate-50 hover:text-rose-700 disabled:opacity-50"
+                  >
+                    −
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <button
+            type="button"
+            onClick={addExtraPage}
+            disabled={busy}
+            className="mt-2 rounded-md px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50 disabled:opacity-50"
+          >
+            + Add page
+          </button>
+          <span className="mt-1 block text-xs text-slate-500">
+            Optional. Paths like <code>/services</code>, or full URLs. Use this when a page is
+            not found automatically — a site built with React or Vue often has routes that
+            only its own JavaScript knows about, and those are reached by navigating the page
+            rather than by requesting the address.
+          </span>
         </div>
 
         <div className="sm:col-span-2">
@@ -333,10 +399,10 @@ export default function ClonePanel({ ready }: { ready: boolean }) {
             label="Fidelity"
             hint={
               draft.cloneMode === "exact"
-                ? "Keeps the source's own markup and stylesheet, so the page renders as it did on the original. Edit it as theme files rather than in the Elementor canvas."
+                ? "Each band becomes one HTML widget holding the source's own markup, styled by the source's own stylesheet. Looks the same as the original. In Elementor you move whole bands and edit their HTML, not individual headings."
                 : draft.cloneMode === "editable"
-                  ? "Rebuilds every section as native Elementor widgets. Fully editable, but a page built with a CSS framework will only approximate the original."
-                  : "Keeps the markup for sections that would lose too much, and rebuilds the rest as Elementor widgets."
+                  ? "Every band is rebuilt from Heading, Text, Button, Image and Icon widgets you edit in the canvas, the header and footer included — they sit on each page rather than in the theme. They wear the source's CSS classes so they still look close, but section backgrounds and video cannot be reproduced."
+                  : "Bands that translate cleanly become editable widgets; a band holding video, a form or anything Elementor cannot express keeps its original markup. Usually the best of both."
             }
           >
             <select
@@ -347,9 +413,9 @@ export default function ClonePanel({ ready }: { ready: boolean }) {
               disabled={busy}
               className={INPUT_CLASS}
             >
-              <option value="exact">Exact — looks identical</option>
-              <option value="auto">Balanced — exact where it matters</option>
-              <option value="editable">Editable — native Elementor widgets</option>
+              <option value="exact">Exact — identical, edited as HTML</option>
+              <option value="auto">Balanced — editable widgets, markup where needed</option>
+              <option value="editable">Editable — native widgets everywhere</option>
             </select>
           </Field>
           {draft.cloneMode === "auto" ? (

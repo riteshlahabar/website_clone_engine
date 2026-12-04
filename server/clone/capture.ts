@@ -15,9 +15,11 @@ import type { Browser, Page } from "playwright";
 import {
   DESKTOP_UA,
   extractOnPage,
+  gotoSettled,
   launchBrowser,
+  newExtractContext,
   screenshotPage,
-  withPage,
+  settlePage,
   type ExtractOptions,
   type StyleNode,
 } from "./extract.ts";
@@ -190,7 +192,122 @@ export type CaptureSession = {
 export type CaptureOptions = ExtractOptions & {
   /** Where source screenshots are written. Defaults to out/screenshots. */
   screenshotDir?: string;
+  /**
+   * The site's entry URL, enabling the client-side navigation fallback.
+   *
+   * A page whose route exists only inside a JavaScript router cannot be
+   * reached by loading its URL — the server has never heard of the path and
+   * answers 404. Given a base URL, such a page is reached the way a visitor
+   * reaches it: load the entry page, click the link, capture what renders.
+   * Without one, a 404 is taken at face value.
+   */
+  baseUrl?: string;
 };
+
+/**
+ * Reach a route that the server does not serve, by navigating inside the page.
+ *
+ * Returns false when the route could not be reached, which is the honest
+ * answer for a path that really does not exist. The caller then skips the page
+ * rather than cloning somebody's 404.
+ */
+async function reachByClientNav(
+  page: Page,
+  targetUrl: string,
+  baseUrl: string,
+  options: CaptureOptions,
+  logger: JobLogger,
+): Promise<boolean> {
+  const target = new URL(targetUrl);
+  logger.log(
+    `${target.pathname} is not served directly; trying in-page navigation from ${baseUrl}.`,
+  );
+
+  await gotoSettled(page, baseUrl, options);
+
+  // A marker on `window` that a full document load would wipe out. Clicking a
+  // link the router does *not* intercept navigates for real, and we would end
+  // up capturing the server's 404 while believing we had the route — this is
+  // how that case is caught.
+  await page.evaluate(() => {
+    (window as unknown as { __wpcSameDocument?: number }).__wpcSameDocument = 1;
+  });
+
+  const clicked = await page.evaluate((pathname: string) => {
+    const trim = (value: string) => (value.length > 1 ? value.replace(/\/+$/, "") : value);
+    const match = Array.from(document.querySelectorAll("a[href]")).find((anchor) => {
+      try {
+        return trim(new URL((anchor as HTMLAnchorElement).href).pathname) === trim(pathname);
+      } catch {
+        return false;
+      }
+    });
+    if (!match) return false;
+    (match as HTMLAnchorElement).click();
+    return true;
+  }, target.pathname);
+
+  if (!clicked) {
+    // Nothing on the entry page links to it. Push the route and raise the event
+    // a client-side router listens for — the same thing the browser's Back
+    // button does, which every router has to handle.
+    logger.log(`No link to ${target.pathname} on the entry page; pushing the route instead.`);
+    await page.evaluate((href: string) => {
+      history.pushState({}, "", href);
+      dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+    }, targetUrl);
+  }
+
+  try {
+    await page.waitForFunction(
+      (pathname: string) => {
+        const trim = (value: string) =>
+          value.length > 1 ? value.replace(/\/+$/, "") : value;
+        return trim(location.pathname) === trim(pathname);
+      },
+      target.pathname,
+      { timeout: 15_000 },
+    );
+  } catch {
+    logger.warn(`${target.pathname} never became the current route.`);
+    return false;
+  }
+
+  const sameDocument = await page.evaluate(
+    () => (window as unknown as { __wpcSameDocument?: number }).__wpcSameDocument === 1,
+  );
+  if (!sameDocument) {
+    logger.warn(
+      `${target.pathname} triggered a real page load rather than a route change, ` +
+        `so the server's response is all there is.`,
+    );
+    return false;
+  }
+
+  await settlePage(page, options);
+
+  // The route being current does not mean the router matched it. Pushing a
+  // path no route claims leaves the app mounted and empty: measured on the
+  // test site, an invented path rendered 0 characters of text and 10 elements
+  // — `<html>`, `<head>`, `<body>`, the bundle's scripts and an empty mount
+  // point — where a real route rendered 1275 characters across 237 elements.
+  // Without this check that empty render sails through as a captured page and
+  // becomes a blank WordPress page, with every structural check passing.
+  const rendered = await page.evaluate(() => ({
+    text: (document.body.innerText ?? "").trim().length,
+    // A page can legitimately be all picture and no prose.
+    visuals: document.querySelectorAll("img, svg, video, canvas, picture").length,
+  }));
+  if (rendered.text === 0 && rendered.visuals === 0) {
+    logger.warn(
+      `${target.pathname} became the current route but rendered nothing, ` +
+        `so no route matches it.`,
+    );
+    return false;
+  }
+
+  return true;
+}
 
 /**
  * Open a capture session. The caller must `close()` it, which shuts the
@@ -210,7 +327,27 @@ export async function openCaptureSession(
     async capture(url: string, slug: string): Promise<CapturedPage> {
       const screenshotPath = path.join(screenshotDir, `${slug}-source.png`);
 
-      return withPage(browser, url, options, async (page) => {
+      // The context is managed here rather than through `withPage` because a
+      // route-only page needs the page kept open across two navigations.
+      const context = await newExtractContext(browser, options);
+      try {
+        const page = await context.newPage();
+        const status = await gotoSettled(page, url, options);
+
+        if (status >= 400) {
+          if (!options.baseUrl || url === options.baseUrl) {
+            throw new Error(`${url} returned HTTP ${status}.`);
+          }
+          const reached = await reachByClientNav(page, url, options.baseUrl, options, logger);
+          if (!reached) {
+            throw new Error(
+              `${url} returned HTTP ${status} and could not be reached by in-page ` +
+                `navigation either, so there is no page here to clone.`,
+            );
+          }
+          logger.success(`Reached ${new URL(url).pathname} as a client-side route.`);
+        }
+
         const extracted = await extractOnPage(page);
         const title = await page.title();
 
@@ -286,7 +423,9 @@ export async function openCaptureSession(
           screenshotPath,
           stats,
         };
-      });
+      } finally {
+        await context.close();
+      }
     },
 
     async close(): Promise<void> {

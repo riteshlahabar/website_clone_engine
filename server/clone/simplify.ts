@@ -71,16 +71,42 @@ function fold(wrapper: StyleNode, child: SimpleNode): SimpleNode {
     if (!styles[key] && wrapper.styles[key]) styles[key] = wrapper.styles[key];
   }
 
+  // The wrapper's classes come along. They are what the native mapper hands to
+  // Elementor's CSS Classes field, and a folded-away wrapper routinely carried
+  // the spacing or alignment that makes the child sit where it does. The
+  // wrapper's go first so the child's own classes read last, matching the
+  // order they appeared in the source.
+  const classes = [wrapper.classes, child.classes]
+    .filter((value): value is string => Boolean(value))
+    .join(" ")
+    .trim();
+
   return {
     ...child,
     styles,
+    ...(classes ? { classes } : {}),
+    // A background video sits on the wrapper that the video covers, so folding
+    // that wrapper away would drop it — the same way the wrapper's classes
+    // would be lost without the line above.
+    ...(child.backgroundVideo
+      ? {}
+      : wrapper.backgroundVideo
+        ? {
+            backgroundVideo: wrapper.backgroundVideo,
+            ...(wrapper.backgroundVideoPoster
+              ? { backgroundVideoPoster: wrapper.backgroundVideoPoster }
+              : {}),
+          }
+        : {}),
     boxedWidth: child.boxedWidth ?? boxedWidthOf(wrapper),
     collapsed: (child.collapsed ?? 0) + 1,
   };
 }
 
 function isEmpty(node: StyleNode): boolean {
-  return !node.text && !node.src && node.children.length === 0 && !paints(node);
+  return (
+    !node.text && !node.src && !node.svg && node.children.length === 0 && !paints(node)
+  );
 }
 
 /**
@@ -102,7 +128,7 @@ const LANDMARK_TAGS = new Set([
  */
 function isRemovableWrapper(node: StyleNode): boolean {
   if (node.children.length !== 1) return false;
-  if (node.text || node.src) return false;
+  if (node.text || node.src || node.svg) return false;
   if (node.tag === "a") return false; // a link is semantic, never scaffolding
   if (LANDMARK_TAGS.has(node.tag)) return false;
   if (paints(node)) return false;

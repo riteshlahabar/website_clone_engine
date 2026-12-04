@@ -18,7 +18,13 @@
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { applyImageMap, downloadAssets, importImages } from "./assets.ts";
+import {
+  applyImageMap,
+  applyLinkMap,
+  applyMediaMap,
+  downloadAssets,
+  importImages,
+} from "./assets.ts";
 import { openCaptureSession, type CapturedPage } from "./capture.ts";
 import {
   cloneScreenshotPath,
@@ -28,7 +34,7 @@ import {
   type VisualComparison,
 } from "./compare.ts";
 import { bundleCss, SCOPE_CLASS } from "./css.ts";
-import { discoverPages } from "./discover.ts";
+import { discoverPages, normalizeUrl } from "./discover.ts";
 import { mapSectionsHybrid, summarizeDecisions, type SectionDecision } from "./hybrid.ts";
 import { toHex } from "./map.ts";
 import {
@@ -277,7 +283,11 @@ export async function runClone(
       ? options.pages
       : await discoverPages(
           spec.sourceUrl,
-          { maxPages: spec.crawl.maxPages, respectRobots: spec.crawl.respectRobots },
+          {
+            maxPages: spec.crawl.maxPages,
+            respectRobots: spec.crawl.respectRobots,
+            extraUrls: spec.crawl.urls,
+          },
           logger,
         );
 
@@ -291,6 +301,9 @@ export async function runClone(
     {
       width: spec.fidelity.viewportWidth,
       height: spec.fidelity.viewportHeight,
+      // Lets capture reach a page whose route lives only in the site's own
+      // JavaScript, by navigating from here the way a visitor would.
+      baseUrl: spec.sourceUrl,
     },
     logger,
   );
@@ -375,6 +388,13 @@ export async function runClone(
     media.get(url)?.url ?? cssAssets.get(url) ?? null;
 
   // ---- 7. Child theme with the chrome and the bundled CSS ----
+  //
+  // `editable` maps the chrome onto every page as native widgets instead, so
+  // the theme must not render it as well — two headers is worse than one that
+  // cannot be edited. Elementor answers site-wide chrome with the Theme
+  // Builder, which is Pro; on the free tier a per-page copy is the only header
+  // and footer the canvas can edit.
+  const chromeOnPage = spec.fidelity.mode === "editable";
   const { chrome } = detectChrome(front.sections);
   logger.step("Writing the child theme…");
   const theme = await writeChildTheme({
@@ -383,28 +403,35 @@ export async function runClone(
     name: `${siteTitle} (clone)`,
     sourceUrl: spec.sourceUrl,
     css: bundle.css,
-    chrome,
+    chrome: chromeOnPage ? { header: [], footer: [] } : chrome,
     shell: front.shell,
     sanitize: { baseUrl: front.url, rewriteAsset },
   });
   logger.success(
-    `Theme ${themeSlug}: header ${theme.hasHeader ? "cloned" : "not found"}, ` +
-      `footer ${theme.hasFooter ? "cloned" : "not found"}, ` +
-      `${(theme.cssBytes / 1024).toFixed(0)} KB of CSS.`,
+    chromeOnPage
+      ? `Theme ${themeSlug}: header and footer left on the page as editable ` +
+          `widgets, ${(theme.cssBytes / 1024).toFixed(0)} KB of CSS.`
+      : `Theme ${themeSlug}: header ${theme.hasHeader ? "cloned" : "not found"}, ` +
+          `footer ${theme.hasFooter ? "cloned" : "not found"}, ` +
+          `${(theme.cssBytes / 1024).toFixed(0)} KB of CSS.`,
   );
   await run(logger, ["theme", "activate", themeSlug], { sitePath: target.sitePath });
 
   // ---- 8. Pages ----
   // Internal links are rewritten to the cloned equivalents, so navigating the
   // clone stays inside the clone.
+  // Keyed on the canonical form: the href a page carries can be any spelling
+  // that normalizes to the same page — `index.html` and `/` being the usual
+  // pair — and an unmatched key leaves the link pointing at the source site.
   const linkMap = new Map<string, string>();
   for (const page of pages) {
     linkMap.set(
-      page.url,
+      normalizeUrl(page.url) ?? page.url,
       page.isFrontPage ? `${target.siteUrl}/` : `${target.siteUrl}/${page.slug}/`,
     );
   }
-  const rewriteLink = (url: string): string | null => linkMap.get(url) ?? null;
+  const rewriteLink = (url: string): string | null =>
+    linkMap.get(normalizeUrl(url) ?? url) ?? null;
 
   const cloned: ClonedPage[] = [];
   for (const page of captured) {
@@ -413,15 +440,29 @@ export async function runClone(
     const isFront = descriptor?.isFrontPage ?? page.url === front.url;
     const title = descriptor?.title || page.title || pageSlug;
 
-    // The chrome lives in the theme now, so it must not also be in the page.
-    const { body } = detectChrome(page.sections);
+    // Unless the chrome is being mapped onto the page, it lives in the theme
+    // and must not also be in the page.
+    const bands = chromeOnPage ? page.sections : detectChrome(page.sections).body;
 
-    const mapped = mapSectionsHybrid(body, {
+    const mapped = mapSectionsHybrid(bands, {
       mode: spec.fidelity.mode,
       threshold: spec.fidelity.htmlFallbackThreshold,
       sanitize: { baseUrl: page.url, rewriteAsset, rewriteLink },
     });
     const swapped = applyImageMap(mapped.elements, media);
+    // Markup widgets had their hrefs rewritten during sanitising; natively
+    // mapped ones carry the source's absolute URLs until this runs, and a
+    // clone whose every link leaves the clone is not a clone of anything.
+    const relinked = applyLinkMap(mapped.elements, rewriteLink);
+    // Background videos live in the theme's assets folder, not the media
+    // library. `rewriteAsset` returns a path relative to the stylesheet, which
+    // is right inside CSS and wrong in an Elementor setting — the browser would
+    // resolve it against the *page* URL. Measured: the hero video 404'd at
+    // `/<slug>/assets/hero.mp4`. Hence the absolute theme URL here.
+    applyMediaMap(mapped.elements, (url) => {
+      const relative = cssAssets.get(url);
+      return relative ? `${target.siteUrl}/wp-content/themes/${themeSlug}/${relative}` : null;
+    });
 
     // validateDocument also flags leftover {{tokens}}, which is a brief-only
     // concern — a cloned page may legitimately contain that text — so that one
@@ -448,7 +489,10 @@ export async function runClone(
     });
 
     const summary = summarizeDecisions(mapped.decisions);
-    logger.success(`“${title}”: ${summary}, ${swapped} image reference(s) localized.`);
+    logger.success(
+      `“${title}”: ${summary}, ${swapped} image reference(s) localized, ` +
+        `${relinked} link(s) pointed at the clone.`,
+    );
 
     cloned.push({
       title,

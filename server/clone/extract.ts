@@ -18,20 +18,65 @@
  * - The browser is supplied by the caller (`extractFromPage`) so a crawl of
  *   twenty pages launches Chromium once rather than twenty times.
  */
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 
 /** A node after pruning and simplification, with the styles the mapper needs. */
 export type StyleNode = {
   tag: string;
   /** Index of this node in the extraction walk; `data-wpc-ref` in the page. */
   ref: number;
+  /**
+   * The element's own `class` attribute, verbatim.
+   *
+   * Kept so the native mapper can hand them to Elementor's CSS Classes field.
+   * The cloned stylesheet is already loaded and scoped, so a native widget
+   * wearing the source's classes is painted by the source's own CSS — which is
+   * the only way to get a widget that is both editable and looks right.
+   */
+  classes?: string;
+  /**
+   * An inline `<svg>`'s own markup, kept verbatim.
+   *
+   * SVG used to be skipped outright, which silently deleted every icon on the
+   * page — the test site's feature lists and service cards came out as empty
+   * coloured circles. Elementor's free tier has no widget that can draw an
+   * arbitrary SVG, so the mapper emits a small HTML widget holding this.
+   */
+  svg?: string;
   /** Visible text, for leaf-ish nodes only. */
   text?: string;
+  /**
+   * The element's inner HTML, when everything inside it is inline formatting.
+   *
+   * `text` holds only an element's *own* text nodes, which silently deleted
+   * every marked-up phrase on the page: `<h1>Rasgulla <em>Makhana (5HP)</em>
+   * </h1>` became a heading reading "Rasgulla", and the mapper never descended
+   * because it had already emitted a widget for the h1.
+   *
+   * Recorded rather than reassembled from `text` and `children`, because the
+   * order those interleave in is not recoverable from the two lists. Only set
+   * when no descendant is block-level or an image, so a node carrying it can
+   * be emitted as one widget with nothing left behind.
+   */
+  richText?: string;
   /** Resolved absolute URL for images. */
   src?: string;
   alt?: string;
   /** Resolved absolute URL for links. */
   href?: string;
+  /**
+   * A video that covers this node, painted by an absolutely positioned child
+   * rather than by CSS.
+   *
+   * Recorded on the covered node instead of kept as a node of its own, because
+   * the video element holds no text and would be pruned as empty — which is
+   * how the test site's hero background disappeared, taking the whole band
+   * onto the markup path with it. Elementor containers have a free
+   * background-video field, so the mapper can honour this.
+   */
+  backgroundVideo?: string;
+  /** The video's `poster`, used as Elementor's background-video fallback. */
+  backgroundVideoPoster?: string;
   /** Layout box, used to infer section boundaries and column widths. */
   rect: { x: number; y: number; width: number; height: number };
   styles: Record<string, string>;
@@ -115,7 +160,27 @@ export async function withPage<T>(
   options: ExtractOptions,
   fn: (page: Page) => Promise<T>,
 ): Promise<T> {
-  const context = await browser.newContext({
+  const context = await newExtractContext(browser, options);
+  try {
+    const page = await context.newPage();
+    await gotoSettled(page, url, options);
+    return await fn(page);
+  } finally {
+    await context.close();
+  }
+}
+
+/**
+ * A browser context configured the way extraction expects.
+ *
+ * Separate from `withPage` because the capture phase sometimes has to keep a
+ * page open across more than one navigation — see `gotoSettled`.
+ */
+export async function newExtractContext(
+  browser: Browser,
+  options: ExtractOptions,
+): Promise<BrowserContext> {
+  return browser.newContext({
     viewport: {
       width: options.width ?? 1440,
       height: options.height ?? 900,
@@ -123,17 +188,55 @@ export async function withPage<T>(
     deviceScaleFactor: 1,
     userAgent: DESKTOP_UA,
   });
-  try {
-    const page = await context.newPage();
-    await page.goto(url, {
-      waitUntil: "networkidle",
-      timeout: options.timeoutMs ?? 60_000,
-    });
-    await settle(page, options.settleMs ?? 800);
-    return await fn(page);
-  } finally {
-    await context.close();
-  }
+}
+
+/**
+ * Navigate an already-open page and wait for it to settle.
+ *
+ * Returns the HTTP status, or 0 when Playwright reports no response (a
+ * same-document navigation, which has none). The status is the whole reason
+ * this is exposed: a client-side router's routes are often unknown to the
+ * server, so a 404 here means "ask the page, not the host" rather than "this
+ * page does not exist". `withPage` discarded it.
+ */
+export async function gotoSettled(
+  page: Page,
+  url: string,
+  options: ExtractOptions,
+): Promise<number> {
+  const response = await page.goto(url, {
+    waitUntil: "networkidle",
+    timeout: options.timeoutMs ?? 60_000,
+  });
+  await settle(page, options.settleMs ?? 800);
+  return response ? response.status() : 0;
+}
+
+/** Let an already-navigated page settle: lazy images, reveal animations. */
+export async function settlePage(page: Page, options: ExtractOptions): Promise<void> {
+  await settle(page, options.settleMs ?? 800);
+}
+
+/**
+ * Every link the *rendered* page contains, as absolute URLs.
+ *
+ * Discovery works on `fetch` + cheerio, which sees nothing on a single-page
+ * app: the server sends an empty shell and the router builds the navigation in
+ * JavaScript. This is the escape hatch — one real render, used only when the
+ * static crawl comes back with nothing to follow.
+ */
+export async function renderedLinks(
+  browser: Browser,
+  url: string,
+  options: ExtractOptions = {},
+): Promise<string[]> {
+  return withPage(browser, url, options, (page) =>
+    page.evaluate(() =>
+      Array.from(document.querySelectorAll("a[href]"))
+        .map((anchor) => (anchor as HTMLAnchorElement).href)
+        .filter((href) => /^https?:/i.test(href)),
+    ),
+  );
 }
 
 /** Run the in-page extraction on a page that has already settled. */
@@ -268,8 +371,25 @@ async function settle(page: Page, settleMs: number): Promise<void> {
 function extractInPage({ props }: { props: string[] }) {
   const SKIP_TAGS = new Set([
     "script", "style", "noscript", "meta", "link", "head", "title",
-    "svg", "path", "iframe", "template", "br", "hr",
+    "path", "iframe", "template", "br", "hr",
   ]);
+
+  /** An inline SVG is captured whole and never descended into. */
+  const SVG_LIMIT = 12_000;
+
+  /**
+   * Tags that mark up a phrase rather than a block of the page. An element
+   * built only from these is one piece of text however many nodes it holds.
+   */
+  const INLINE_TAGS = new Set([
+    "a", "abbr", "b", "bdi", "bdo", "big", "br", "cite", "code", "del", "dfn",
+    "em", "i", "ins", "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp",
+    "small", "span", "strike", "strong", "sub", "sup", "time", "tt", "u",
+    "var", "wbr",
+  ]);
+
+  /** Past this an "inline" element is a block of the page in disguise. */
+  const RICH_TEXT_LIMIT = 4_000;
 
   const colorWeights = new Map<string, number>();
   const fontWeights = new Map<string, number>();
@@ -295,6 +415,30 @@ function extractInPage({ props }: { props: string[] }) {
     return text.replace(/\s+/g, " ").trim();
   };
 
+  /** Is every element inside this one just inline markup? */
+  const inlineOnly = (element: Element): boolean =>
+    Array.from(element.children).every(
+      (child) => INLINE_TAGS.has(child.tagName.toLowerCase()) && inlineOnly(child),
+    );
+
+  /**
+   * An element's inner HTML, when it is one marked-up phrase.
+   *
+   * The refs stamped on descendants during the walk are stripped: they are
+   * this pass's own bookkeeping and would otherwise be published into the
+   * cloned page.
+   */
+  const richTextOf = (element: Element): string | undefined => {
+    if (element.children.length === 0) return undefined;
+    if (!inlineOnly(element)) return undefined;
+    const html = element.innerHTML.replace(/\s*data-wpc-ref="\d+"/g, "").trim();
+    if (!html || html.length > RICH_TEXT_LIMIT) return undefined;
+    // Nothing but tags: an empty decorative span, which `text` already
+    // reports as absent and the mapper would emit as a widget saying nothing.
+    if (!element.textContent?.trim()) return undefined;
+    return html;
+  };
+
   const record = (style: CSSStyleDeclaration, area: number) => {
     const background = style.backgroundColor;
     if (background && !/rgba\(0, 0, 0, 0\)|transparent/.test(background)) {
@@ -310,10 +454,15 @@ function extractInPage({ props }: { props: string[] }) {
   type Node_ = {
     tag: string;
     ref: number;
+    classes?: string;
+    svg?: string;
     text?: string;
     src?: string;
     alt?: string;
     href?: string;
+    richText?: string;
+    backgroundVideo?: string;
+    backgroundVideoPoster?: string;
     rect: { x: number; y: number; width: number; height: number };
     styles: Record<string, string>;
     children: Node_[];
@@ -343,9 +492,13 @@ function extractInPage({ props }: { props: string[] }) {
     }
 
     const children: Node_[] = [];
-    for (const child of Array.from(element.children)) {
-      const mapped = walk(child, depth + 1);
-      if (mapped) children.push(mapped);
+    // An SVG is a leaf: its internals are drawing instructions, not content,
+    // and walking into <path> produces a tree of nodes with no meaning.
+    if (tag !== "svg") {
+      for (const child of Array.from(element.children)) {
+        const mapped = walk(child, depth + 1);
+        if (mapped) children.push(mapped);
+      }
     }
 
     // The ref is stamped on the element so a later pass can ask for this
@@ -356,8 +509,24 @@ function extractInPage({ props }: { props: string[] }) {
 
     const node: Node_ = { tag, ref, rect, styles, children };
 
+    // SVG and similar carry an SVGAnimatedString rather than a plain string,
+    // so the attribute is read instead of the property.
+    const classAttribute = (element.getAttribute("class") ?? "").replace(/\s+/g, " ").trim();
+    if (classAttribute) node.classes = classAttribute;
+
+    if (tag === "svg") {
+      const markup = element.outerHTML;
+      // A huge inline SVG is an illustration, not an icon, and embedding it in
+      // every widget would bloat the document past what Elementor will load.
+      if (markup.length <= SVG_LIMIT) node.svg = markup;
+    }
+
     const text = ownText(element);
     if (text) node.text = text;
+
+    // Read after the children are walked, so their refs exist to be stripped.
+    const rich = richTextOf(element);
+    if (rich) node.richText = rich;
 
     if (tag === "img") {
       const image = element as HTMLImageElement;
@@ -388,6 +557,43 @@ function extractInPage({ props }: { props: string[] }) {
             images.push(new URL(url, location.href).href);
           }
         }
+      }
+    }
+
+    // A band's background video, lifted onto the band itself.
+    //
+    // Sites paint a hero background with an absolutely positioned `<video>`
+    // that covers the section, not with a CSS background — and that video node
+    // holds no text, so it is dropped below as empty, taking the background
+    // with it. Elementor containers *do* have a background-video field, and it
+    // is free, so the link is recorded on the covered ancestor instead. No
+    // node is added: a new node here would change band detection, which is the
+    // part of this engine that breaks most easily.
+    //
+    // The nearest covered ancestor wins, since children are walked first.
+    if (!children.some((child) => child.backgroundVideo)) {
+      for (const candidate of Array.from(element.querySelectorAll("video"))) {
+        const candidateStyle = window.getComputedStyle(candidate);
+        if (candidateStyle.position !== "absolute" && candidateStyle.position !== "fixed") {
+          continue;
+        }
+        const candidateBox = candidate.getBoundingClientRect();
+        const covers =
+          rect.width > 0 &&
+          rect.height > 0 &&
+          candidateBox.width >= rect.width * 0.9 &&
+          candidateBox.height >= rect.height * 0.9;
+        if (!covers) continue;
+        const link = (candidate as HTMLVideoElement).currentSrc ||
+          candidate.getAttribute("src") ||
+          candidate.querySelector("source")?.getAttribute("src") || "";
+        if (!link || link.startsWith("data:")) continue;
+        node.backgroundVideo = new URL(link, location.href).href;
+        const fallback = candidate.getAttribute("poster");
+        if (fallback && !fallback.startsWith("data:")) {
+          node.backgroundVideoPoster = new URL(fallback, location.href).href;
+        }
+        break;
       }
     }
 
@@ -428,7 +634,7 @@ function extractInPage({ props }: { props: string[] }) {
     }
 
     // Drop containers that hold neither content nor visible styling.
-    const hasContent = Boolean(node.text || node.src || children.length > 0);
+    const hasContent = Boolean(node.text || node.src || node.svg || children.length > 0);
     if (!hasContent) {
       const paints =
         (styles["background-color"] &&
