@@ -388,13 +388,6 @@ export async function runClone(
     media.get(url)?.url ?? cssAssets.get(url) ?? null;
 
   // ---- 7. Child theme with the chrome and the bundled CSS ----
-  //
-  // `editable` maps the chrome onto every page as native widgets instead, so
-  // the theme must not render it as well — two headers is worse than one that
-  // cannot be edited. Elementor answers site-wide chrome with the Theme
-  // Builder, which is Pro; on the free tier a per-page copy is the only header
-  // and footer the canvas can edit.
-  const chromeOnPage = spec.fidelity.mode === "editable";
   const { chrome } = detectChrome(front.sections);
   logger.step("Writing the child theme…");
   const theme = await writeChildTheme({
@@ -403,17 +396,14 @@ export async function runClone(
     name: `${siteTitle} (clone)`,
     sourceUrl: spec.sourceUrl,
     css: bundle.css,
-    chrome: chromeOnPage ? { header: [], footer: [] } : chrome,
+    chrome,
     shell: front.shell,
     sanitize: { baseUrl: front.url, rewriteAsset },
   });
   logger.success(
-    chromeOnPage
-      ? `Theme ${themeSlug}: header and footer left on the page as editable ` +
-          `widgets, ${(theme.cssBytes / 1024).toFixed(0)} KB of CSS.`
-      : `Theme ${themeSlug}: header ${theme.hasHeader ? "cloned" : "not found"}, ` +
-          `footer ${theme.hasFooter ? "cloned" : "not found"}, ` +
-          `${(theme.cssBytes / 1024).toFixed(0)} KB of CSS.`,
+    `Theme ${themeSlug}: header ${theme.hasHeader ? "cloned" : "not found"}, ` +
+      `footer ${theme.hasFooter ? "cloned" : "not found"}, ` +
+      `${(theme.cssBytes / 1024).toFixed(0)} KB of CSS.`,
   );
   await run(logger, ["theme", "activate", themeSlug], { sitePath: target.sitePath });
 
@@ -440,11 +430,10 @@ export async function runClone(
     const isFront = descriptor?.isFrontPage ?? page.url === front.url;
     const title = descriptor?.title || page.title || pageSlug;
 
-    // Unless the chrome is being mapped onto the page, it lives in the theme
-    // and must not also be in the page.
-    const bands = chromeOnPage ? page.sections : detectChrome(page.sections).body;
+    // The chrome lives in the theme now, so it must not also be in the page.
+    const { body } = detectChrome(page.sections);
 
-    const mapped = mapSectionsHybrid(bands, {
+    const mapped = mapSectionsHybrid(body, {
       mode: spec.fidelity.mode,
       threshold: spec.fidelity.htmlFallbackThreshold,
       sanitize: { baseUrl: page.url, rewriteAsset, rewriteLink },

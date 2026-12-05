@@ -401,7 +401,7 @@ export default function ClonePanel({ ready }: { ready: boolean }) {
               draft.cloneMode === "exact"
                 ? "Each band becomes one HTML widget holding the source's own markup, styled by the source's own stylesheet. Looks the same as the original. In Elementor you move whole bands and edit their HTML, not individual headings."
                 : draft.cloneMode === "editable"
-                  ? "Every band is rebuilt from Heading, Text, Button, Image and Icon widgets you edit in the canvas, the header and footer included — they sit on each page rather than in the theme. They wear the source's CSS classes so they still look close, but section backgrounds and video cannot be reproduced."
+                  ? "Every band is rebuilt from Heading, Text, Button, Image and Icon widgets you edit in the canvas. They wear the source's CSS classes so they still look close, but section backgrounds and video cannot be reproduced."
                   : "Bands that translate cleanly become editable widgets; a band holding video, a form or anything Elementor cannot express keeps its original markup. Usually the best of both."
             }
           >
